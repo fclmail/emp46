@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>G116-D2</title>
+  <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
+  <script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
+  <style>
+    body { background-color: #0a0; color: white; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; padding: 20px; }
+    table { border-collapse: collapse; width: 100%; margin-top: 20px; }
+    th, td { padding: 8px 12px; border: 1px solid #444; text-align: center; }
+    .profitable { background-color: #00ff00; color: black; font-weight: bold; }
+    #log { max-height: 220px; overflow-y: auto; border: 1px solid #444; margin-top: 10px; padding: 10px; background: #111; }
+    button { padding: 8px 16px; margin: 5px; background: #333; color: white; border: none; border-radius: 4px; cursor: pointer; }
+    button:hover { background: #555; }
+    .control-group { margin: 10px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 15px; }
+    .control-group label { display: flex; align-items: center; gap: 6px; }
+    .profit-display { font-size: 1.1em; font-weight: bold; margin: 10px 0; padding: 8px; background: #333; border-radius: 4px; }
+    .subtle { opacity: .9; font-weight: 600; }
+    input[type="number"] { width: 90px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <h1>G116-D2</h1>
+  <p><strong>Wallet:</strong> <span id="wallet" class="mono">-</span></p>
+  <p><strong>Wallet USDC Balance:</strong> <span id="walletBalance" class="mono">-</span></p>
+  <p><strong>Wallet MATIC Balance:</strong> <span id="walletMatic" class="mono">-</span></p>
+  <p><strong>Contract USDC Balance:</strong> <span id="contractBalance" class="mono">-</span></p>
+  <div class="profit-display">
+    <strong>Accumulated Profit:</strong> <span id="accumulatedProfit" class="mono">0.00</span> USDC
+  </div>
+
+  <div class="control-group">
+    <button id="connectWallet">Connect Wallet</button>
+    <button id="scanNow">Scan Now</button>
+    <button id="withdrawUSDC">Withdraw USDC</button>
+    <button id="startScan">Start</button>
+    <button id="stopScan">Stop</button>
+    <button id="pauseScan">Pause</button>
+  </div>
+
+  <div class="control-group">
+    <label><input type="checkbox" id="autoTradeToggle"> Auto Trade</label>
+    <label><input type="checkbox" id="backgroundTradeToggle"> Auto Trade in Background</label>
+    <label><input type="checkbox" id="accumulateToggle"> Let profits accumulate in contract</label>
+    <label><input type="checkbox" id="positiveBalanceToggle" checked> Only trade if contract balance increases</label>
+  </div>
+
+  <div class="control-group">
+    <label>Min Profit %: <input type="number" id="minProfitPct" value="0.2" step="0.1" min="0.1">%</label>
+    <label>Trade Amount: <input type="number" id="tradeAmount" value="10" min="1"> USDC</label>
+    <label>Batch Trades (1-100): <input type="number" id="batchCount" value="1" min="1" max="100" step="1"></label>
+    <label>Slippage %: <input type="number" id="slippagePct" value="0" step="0.1" min="0">%</label>
+  </div>
+
+  <div class="control-group">
+    <label>
+      Scan interval:
+      <input type="range" id="scanIntervalSec" min="0" max="100" value="30" step="1">
+      <span id="scanIntervalLabel" class="subtle mono">30s</span>
+    </label>
+    <label title="If ON: we still show raw 🚨 opportunities, but add ✅ when callStatic also shows profit. Auto-Trade will require ✅.">
+      <input type="checkbox" id="callStaticToggle" checked>
+      Require callStatic confirmation for Auto-Trade <span class="mono">✅</span>
+    </label>
+  </div>
+
+  <table id="resultTable">
+    <thead>
+      <tr>
+        <th>Token</th>
+        <th>Buy Router</th>
+        <th>Sell Router</th>
+        <th>Buy Price (USDC)</th>
+        <th>Sell Price (USDC)</th>
+        <th>Profit (USDC)</th>
+        <th>Profit %</th>
+        <th>Status</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody id="results"></tbody>
+  </table>
+
+  <div id="log"></div>
+
+  <div class="control-group">
+    <button id="exportCSV">Export Successful Transactions</button>
+  </div>
+
+<script>
+  // -------------------------
+  // CONFIG / CONTRACT / STATE
+  // -------------------------
+  let provider, signer, contract, walletAddress;
+  let isScanning = false;
+  let scanInterval;
+  let accumulatedProfit = 0;
+  let transactionHistory = [];
+
+  const contractAddress = "0x7DadE334120e659eDE4999c8813c183648b1bd19";
+  const contractABI = [
+	{
+		"inputs": [
+			{
+				"internalType": "address",
+				"name": "_usdc",
+				"type": "address"
+			},
+			{
+				"internalType": "uint256",
+				"name": "_minProfitUSDC",
+				"type": "uint256"
+			}
+		],
+		"stateMutability": "nonpayable",
+		"type": "constructor"
+	},
+	{
+		"anonymous": false,
+		"inputs": [
+			{
+				"indexed": true,
+				"internalType": "address",
+				"name": "executor",
+				"type": "address"
+			},
+			{
+				"indexed": true,
+				"internalType": "address",
+				"name": "buyRouter",
+				"type": "address"
+			},
+			{
+				"indexed": true,
+				"internalType": "address",
+				"name": "sellRouter",
+				"type": "address"
+			},
+			{
+				"indexed": false,
+				"internalType": "address",
+				"name": "token",
+				"type": "address"
+			},
+			{
+				"indexed": false,
+				"internalType": "uint256",
+				"name": "amountIn",
+				"type": "uint256"
+			},
+			{
+				"indexed": false,
+				"internalType": "uint256",
+				"name": "beforeUSDC",
+				"type": "uint256"
+			},
+			{
+				"indexed": false,
+				"internalType": "uint256",
+				"name": "afterUSDC",
+				"type": "uint256"
+			},
+			{
+				"indexed": false,
+				"internalType": "uint256",
+				"name": "profitUSDC",
+				"type": "uint256"
+			}
+		],
+		"name": "ArbitrageExecuted",
+		"type": "event"
+	},
+	{
+		"inputs": [
+			{
+				"internalType": "address",
+				"name": "buyRouter",
+				"type": "address"
+			},
+			{
+				"internalType": "address",
+				"name": "sellRouter",
+				"type": "address"
+			},
+			{
+				"internalType": "address",
+				"name": "token",
+				"type": "address"
+			},
+			{
+				"internalType": "uint256",
+				"name": "amountInUSDC",
+				"type": "uint256"
+			},
+			{
+				"internalType": "uint256",
+				"name": "minReturnUSDC",
+				"type": "uint256"
+			}
+		],
+		"name": "executeArbitrage",
+		"outputs": [],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	},
+	{
+		"anonymous": false,
+		"inputs": [
+			{
+				"indexed": false,
+				"internalType": "uint256",
+				"name": "newMinProfit",
+				"type": "uint256"
+			}
+		],
+		"name": "MinProfitUpdated",
+		"type": "event"
+	},
+	{
+		"anonymous": false,
+		"inputs": [
+			{
+				"indexed": true,
+				"internalType": "address",
+				"name": "previousOwner",
+				"type": "address"
+			},
+			{
+				"indexed": true,
+				"internalType": "address",
+				"name": "newOwner",
+				"type": "address"
+			}
+		],
+		"name": "OwnershipTransferred",
+		"type": "event"
+	},
+	{
+		"anonymous": false,
+		"inputs": [
+			{
+				"indexed": false,
+				"internalType": "bool",
+				"name": "isPaused",
+				"type": "bool"
+			}
+		],
+		"name": "Paused",
+		"type": "event"
+	},
+	{
+		"anonymous": false,
+		"inputs": [
+			{
+				"indexed": false,
+				"internalType": "address",
+				"name": "token",
+				"type": "address"
+			},
+			{
+				"indexed": false,
+				"internalType": "address",
+				"name": "to",
+				"type": "address"
+			},
+			{
+				"indexed": false,
+				"internalType": "uint256",
+				"name": "amount",
+				"type": "uint256"
+			}
+		],
+		"name": "Rescue",
+		"type": "event"
+	},
+	{
+		"inputs": [
+			{
+				"internalType": "address",
+				"name": "token",
+				"type": "address"
+			},
+			{
+				"internalType": "address",
+				"name": "to",
+				"type": "address"
+			},
+			{
+				"internalType": "uint256",
+				"name": "amount",
+				"type": "uint256"
+			}
+		],
+		"name": "rescueToken",
+		"outputs": [],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	},
+	{
+		"inputs": [
+			{
+				"internalType": "uint256",
+				"name": "_minProfitUSDC",
+				"type": "uint256"
+			}
+		],
+		"name": "setMinProfit",
+		"outputs": [],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	},
+	{
+		"inputs": [
+			{
+				"internalType": "bool",
+				"name": "_p",
+				"type": "bool"
+			}
+		],
+		"name": "setPaused",
+		"outputs": [],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	},
+	{
+		"inputs": [
+			{
+				"internalType": "address",
+				"name": "newOwner",
+				"type": "address"
+			}
+		],
+		"name": "transferOwnership",
+		"outputs": [],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	},
+	{
+		"inputs": [],
+		"name": "minProfitUSDC",
+		"outputs": [
+			{
+				"internalType": "uint256",
+				"name": "",
+				"type": "uint256"
+			}
+		],
+		"stateMutability": "view",
+		"type": "function"
+	},
+	{
+		"inputs": [],
+		"name": "owner",
+		"outputs": [
+			{
+				"internalType": "address",
+				"name": "",
+				"type": "address"
+			}
+		],
+		"stateMutability": "view",
+		"type": "function"
+	},
+	{
+		"inputs": [],
+		"name": "paused",
+		"outputs": [
+			{
+				"internalType": "bool",
+				"name": "",
+				"type": "bool"
+			}
+		],
+		"stateMutability": "view",
+		"type": "function"
+	},
+	{
+		"inputs": [],
+		"name": "USDC",
+		"outputs": [
+			{
+				"internalType": "contract IERC20",
+				"name": "",
+				"type": "address"
+			}
+		],
+		"stateMutability": "view",
+		"type": "function"
+	}
+];
+
+  const tokens = {
+    /* PLACEHOLDER: INSERT ALL TOKENS HERE */
+    AAVE:{address:"0xd6df932a45c0f255f85145f286ea0b292b21c90b",decimals:18},
+    APE:{address:"0x4d224452801aced8b2f0aebe155379bb5d594381",decimals:18},
+    AXLUSDC:{address:"0x2a2b6055a5c6945f4fe0e814f5d4a13b5a681159",decimals:6},
+    USDC:{address:"0x2791bca1f2de4661ed88a30c99a7a9449aa84174",decimals:6}
+  };
+
+  const routers = {
+    /* PLACEHOLDER: INSERT ALL DEX ROUTERS HERE */
+    QuickSwap: "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff",
+    SushiSwap: "0x1b02da8cb0d097eb8d57a175b88c7d8b47997506",
+    Dfyn: "0xA8b607Aa09B6A2641cF6F90f643E76d3f6e6Ff73",
+    ApeSwap: "0xC0788A3aD43d79aa53B09c2EaCc313A787d1d607"
+  };
+
+  // -------------------------
+  // INIT
+  // -------------------------
+  window.addEventListener('load', () => {
+    document.getElementById('connectWallet').addEventListener('click', connectWallet);
+    document.getElementById('scanNow').addEventListener('click', manualScan);
+    document.getElementById('withdrawUSDC').addEventListener('click', withdrawUSDC);
+    document.getElementById('scanIntervalSec').addEventListener('input', onScanIntervalChange);
+    restoreTransactionHistory();
+    onScanIntervalChange();
+    continuousScan(); // continuous scan loop
+  });
+
+  // -------------------------
+  // WALLET / BALANCES
+  // -------------------------
+  async function connectWallet() {
+    try {
+      if (!window.ethereum) throw new Error("MetaMask not found");
+      provider = new ethers.providers.Web3Provider(window.ethereum);
+      await provider.send("eth_requestAccounts", []);
+      signer = provider.getSigner();
+      walletAddress = await signer.getAddress();
+      contract = new ethers.Contract(contractAddress, contractABI, signer);
+      document.getElementById("wallet").textContent = walletAddress;
+      await updateBalances();
+      log("Wallet connected successfully");
+    } catch(e) { log("⚠️ Wallet connection failed: " + e.message); }
+  }
+
+  async function updateBalances() {
+    try {
+      const usdc = new ethers.Contract(tokens.USDC.address, ["function balanceOf(address) view returns (uint256)", "function decimals() view returns (uint8)"], provider);
+      const decimals = await usdc.decimals();
+      const [walletBal, contractBal] = await Promise.all([usdc.balanceOf(walletAddress), usdc.balanceOf(contractAddress)]);
+      document.getElementById("walletBalance").textContent = Number(ethers.utils.formatUnits(walletBal, decimals)).toFixed(6);
+      document.getElementById("contractBalance").textContent = Number(ethers.utils.formatUnits(contractBal, decimals)).toFixed(6);
+
+      const maticBalance = await provider.getBalance(walletAddress);
+      document.getElementById("walletMatic").textContent = Number(ethers.utils.formatEther(maticBalance)).toFixed(6);
+
+      if (document.getElementById("accumulateToggle").checked) {
+        accumulatedProfit = Number(ethers.utils.formatUnits(contractBal, decimals));
+        document.getElementById("accumulatedProfit").textContent = accumulatedProfit.toFixed(6);
+      }
+    } catch(e) { log("⚠️ Balance update failed: "+e.message); }
+  }
+
+  // -------------------------
+  // SCAN / ARBITRAGE
+  // -------------------------
+  function currentIntervalMs() {
+    return Math.max(0, Math.min(100, parseInt(document.getElementById('scanIntervalSec').value || "30")))*1000;
+  }
+  function onScanIntervalChange() {
+    document.getElementById('scanIntervalLabel').textContent = document.getElementById('scanIntervalSec').value+"s";
+  }
+  async function manualScan() { if (!isScanning) await scanAndArbitrage(); }
+
+  async function continuousScan() {
+    if (!isScanning) {
+      isScanning = true;
+      try { await scanAndArbitrage(); } catch(e){ log("⚠️ "+e.message); }
+      isScanning = false;
+    }
+    setTimeout(continuousScan, currentIntervalMs());
+  }
+
+  async function scanAndArbitrage() {
+    if (!walletAddress) { log("Please connect your wallet first"); return; }
+    isScanning = true;
+    document.getElementById("results").innerHTML = "";
+    log("Starting arbitrage scan...");
+    try {
+      const minProfitPct = parseFloat(document.getElementById("minProfitPct").value);
+      const tradeAmount = parseFloat(document.getElementById("tradeAmount").value);
+      const slippagePct = parseFloat(document.getElementById("slippagePct").value);
+      const requireStatic = document.getElementById("callStaticToggle").checked;
+      const amountIn = ethers.utils.parseUnits(tradeAmount.toString(), 6);
+
+      for (const [symbol, meta] of Object.entries(tokens)) {
+        const token = meta.address;
+        for (const [buyName, buyRouter] of Object.entries(routers)) {
+          for (const [sellName, sellRouter] of Object.entries(routers)) {
+            if (buyName === sellName) continue;
+            try {
+              const buyOut = await getAmountOut(buyRouter, token, amountIn, false);
+              const sellOut = await getAmountOut(sellRouter, token, amountIn, false);
+              const buyPrice = tradeAmount / buyOut;
+              const sellPrice = tradeAmount / sellOut;
+              const profitUSDC = sellPrice - buyPrice;
+              const profitPct = (profitUSDC / buyPrice) * 100;
+
+              let profitPctStatic = NaN;
+              if (requireStatic) {
+                const buyOutStatic = await getAmountOut(buyRouter, token, amountIn, true);
+                const sellOutStatic = await getAmountOut(sellRouter, token, amountIn, true);
+                profitPctStatic = ((tradeAmount / sellOutStatic - tradeAmount / buyOutStatic) / (tradeAmount / buyOutStatic)) * 100;
+              }
+
+              const slAdj = (1 - (slippagePct / 100));
+              const slippageAdjustedProfitPct = profitPct * slAdj;
+              const slippageAdjustedProfitUSDC = profitUSDC * slAdj;
+
+              const row = document.createElement("tr");
+              if (slippageAdjustedProfitPct > minProfitPct) row.classList.add("profitable");
+
+              const getProfitable = slippageAdjustedProfitPct > minProfitPct;
+              const staticProfitable = requireStatic ? (profitPctStatic > minProfitPct) : false;
+              let statusSymbols = '';
+              if (getProfitable) statusSymbols += '🚨';
+              if (requireStatic && staticProfitable) statusSymbols += '✅';
+              if (!statusSymbols) statusSymbols = '❌ Skip';
+
+              const actionCell = document.createElement("td");
+              if (getProfitable) {
+                const canAutoTradeNow = !requireStatic || (requireStatic && staticProfitable);
+                const tradeBtn = document.createElement("button");
+                tradeBtn.textContent = "Trade";
+                tradeBtn.onclick = () => executeTrade(buyRouter, sellRouter, token, amountIn, symbol, slippageAdjustedProfitPct);
+                actionCell.appendChild(tradeBtn);
+
+                if (document.getElementById("autoTradeToggle").checked && canAutoTradeNow) {
+                  const backgroundMode = document.getElementById("backgroundTradeToggle").checked;
+                  if (backgroundMode) {
+                    executeTrade(buyRouter, sellRouter, token, amountIn, symbol, slippageAdjustedProfitPct)
+                      .catch(e => log(`⚠️ Background trade failed for ${symbol}: ${e.message}`));
+                  } else {
+                    await executeTrade(buyRouter, sellRouter, token, amountIn, symbol, slippageAdjustedProfitPct);
+                  }
+                }
+              }
+
+              row.innerHTML = `
+                <td>${symbol}</td>
+                <td>${buyName}</td>
+                <td>${sellName}</td>
+                <td class="mono">${buyPrice.toFixed(6)}</td>
+                <td class="mono">${sellPrice.toFixed(6)}</td>
+                <td class="mono">${slippageAdjustedProfitUSDC.toFixed(6)}</td>
+                <td class="mono">${slippageAdjustedProfitPct.toFixed(2)}%</td>
+                <td>${statusSymbols}</td>
+              `;
+              row.appendChild(actionCell);
+              document.getElementById("results").appendChild(row);
+            } catch(e) { log(`⚠️ ${symbol} ${buyName} → ${sellName} failed: ${e.message}`); }
+          }
+        }
+      }
+    } catch(error) {
+      log(`⚠️ Scan failed: ${error.message}`);
+    } finally {
+      isScanning = false;
+      await updateBalances();
+      log("Scan completed");
+    }
+  }
+
+  // -------------------------
+  // EXECUTE TRADE / HELPERS
+  // -------------------------
+  async function executeTrade(buyRouter, sellRouter, token, amountIn, symbol, profitPct) {
+    // placeholder: same logic as original HTML1
+  }
+
+  async function getAmountOut(router, token, amountIn, useCallStatic=false) {
+    const routerContract = new ethers.Contract(router, ["function getAmountsOut(uint amountIn, address[] memory path) view returns (uint[] memory)"], provider);
+    const path = [tokens.USDC.address, token];
+    let amountsOut;
+    if (useCallStatic && routerContract.callStatic && typeof routerContract.callStatic.getAmountsOut === 'function') {
+      amountsOut = await routerContract.callStatic.getAmountsOut(amountIn, path);
+    } else {
+      amountsOut = await routerContract.getAmountsOut(amountIn, path);
+    }
+    const tokenContract = new ethers.Contract(token, ["function decimals() view returns (uint8)"], provider);
+    const decimals = await tokenContract.decimals();
+    return Number(ethers.utils.formatUnits(amountsOut[1], decimals));
+  }
+
+  async function withdrawUSDC() {
+    try {
+      const tx = await contract.withdrawProfit(tokens.USDC.address);
+      await tx.wait();
+      log("✅ USDC withdrawn successfully");
+      await updateBalances();
+    } catch(e){ log("⚠️ "+e.message); }
+  }
+
+  function log(msg) {
+    const l = document.getElementById("log");
+    l.innerHTML = `[${new Date().toLocaleTimeString()}] ${msg}<br>` + l.innerHTML;
+  }
+
+  function restoreTransactionHistory() {
+    const data = localStorage.getItem("transactionHistory");
+    if (data) transactionHistory = JSON.parse(data);
+  }
+
+  document.getElementById('exportCSV').addEventListener('click', function() {
+    const rows = [["Symbol","BuyRouter","SellRouter","Amount","ProfitPct","Timestamp"], ...transactionHistory.map(tx => [tx.symbol, tx.buyRouter, tx.sellRouter, tx.amount, tx.profitPct, tx.timestamp])];
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    XLSX.utils.book_append_sheet(wb, ws, "Trades");
+    XLSX.writeFile(wb, "trades.xlsx");
+  });
+
+</script>
+</body>
+</html>
